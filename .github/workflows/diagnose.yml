@@ -138,6 +138,9 @@ jobs:
                   def on_response(response):
                       if response.request.resource_type in ("xhr", "fetch"):
                           statuses[response.status] += 1
+                          0from urllib.parse import urlsplit
+                          u = urlsplit(response.url)
+                          print("API", response.status, u.hostname, u.path)
                       if any(k in response.url for k in cls.XHR_KEYS):
                           captured.append(response)
 
