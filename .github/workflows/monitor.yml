@@ -1,102 +1,208 @@
+
 name: Flight Price Monitor
 
 on:
   schedule:
-    # 每天 01:00 / 07:00 / 13:00 / 19:00 UTC（北京时间 09/15/21/03 点）
-    - cron: '0 1,7,13,19 * * *'
+    - cron: '0 0,12 * * *'
   workflow_dispatch:
-    inputs:
-      from_code:
-        description: '出发地三字码 (如 LZO)'
-        required: true
-        default: 'LZO'
-      from_name:
-        description: '出发地名称 (如 泸州)'
-        required: true
-        default: '泸州'
-      to_code:
-        description: '目的地三字码 (如 BJS)'
-        required: true
-        default: 'BJS'
-      to_name:
-        description: '目的地名称 (如 北京)'
-        required: true
-        default: '北京'
-      depart_dates:
-        description: '去程日期, 逗号分隔 (如 2026-09-30,2026-10-01)'
-        required: true
-        default: '2026-09-30,2026-10-01,2026-10-02'
-      return_dates:
-        description: '回程日期, 逗号分隔 (可选)'
-        required: false
-        default: '2026-10-06'
-      platforms:
-        description: '平台: fliggy,tuniu,qunar,tongcheng,ctrip'
-        required: false
-        default: 'fliggy,tuniu,qunar,tongcheng'
-      threshold:
-        description: '低价提醒阈值（元）'
-        required: false
-        default: '0'
 
 permissions:
-  contents: write
-  pages: write
-  id-token: write
+  contents: read
+
+concurrency:
+  group: flight-monitor
+  cancel-in-progress: false
 
 jobs:
   monitor:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          cache: 'pip'
+
+      - name: Restore price history
+        uses: actions/cache/restore@v4
+        with:
+          path: price_history.json
+          key: flight-hrb-ctu-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            flight-hrb-ctu-
 
       - name: Install dependencies
         run: |
           pip install -r requirements.txt
           python -m playwright install chromium --with-deps
 
-      - name: Build config from workflow_dispatch or defaults
+      - name: Configure and search flights
         run: |
+          DATES=$(python -c "from datetime import datetime; from zoneinfo import ZoneInfo; print(','.join(d for d in ['2027-01-13','2027-01-14','2027-01-15'] if d >= datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()))")
+          if [ -z "$DATES" ]; then
+            echo "Travel dates have passed."
+            exit 0
+          fi
+
           python scripts/build_config.py \
-            --from-code "${{ github.event.inputs.from_code || 'LZO' }}" \
-            --from-name "${{ github.event.inputs.from_name || '泸州' }}" \
-            --to-code "${{ github.event.inputs.to_code || 'BJS' }}" \
-            --to-name "${{ github.event.inputs.to_name || '北京' }}" \
-            --dates "${{ github.event.inputs.depart_dates || '2026-09-30,2026-10-01,2026-10-02' }}" \
-            --return-dates "${{ github.event.inputs.return_dates || '2026-10-06' }}" \
-            --platforms "${{ github.event.inputs.platforms || 'fliggy,tuniu,qunar,tongcheng' }}" \
-            --threshold "${{ github.event.inputs.threshold || '0' }}" \
-            --serverchan-key "${{ secrets.SERVERCHAN_KEY }}" \
+            --from-code HRB \
+            --from-name 哈尔滨 \
+            --to-code CTU \
+            --to-name 成都 \
+            --dates "$DATES" \
+            --return-dates "" \
+            --platforms "ctrip,fliggy,qunar,tongcheng,tuniu" \
+            --threshold 0 \
             --output config.yaml
 
-      - name: Run price monitor (one round)
-        run: python main.py --once
-        timeout-minutes: 15
+          python main.py --once
 
-      - name: Export latest results to JSON
+      - name: Compare prices and notify WeChat
+        env:
+          SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          mkdir -p docs/data
-          python scripts/export_results.py \
-            --db data/prices.db \
-            --out docs/data/latest.json
+          python - <<'PY'
+          import os
+          import json
+          import sqlite3
+          import urllib.request
+          import urllib.parse
+          from pathlib import Path
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
 
-      - name: Render HTML report
-        run: |
-          python scripts/render_report.py \
-            --results-file docs/data/latest.json \
-            --out-dir docs/data
+          today = datetime.now(
+              ZoneInfo("Asia/Shanghai")
+          ).date().isoformat()
 
-      - name: Commit data & report
-        run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add docs/data/
-          git diff --staged --quiet || git commit -m "chore: update price data $(date -u '+%Y-%m-%d %H:%M UTC')"
-          git push
+          if today > "2027-01-15":
+              print("Monitoring period ended.")
+              raise SystemExit(0)
+
+          names = {
+              "ctrip": "携程",
+              "fliggy": "飞猪",
+              "qunar": "去哪儿",
+              "tongcheng": "同程",
+              "tuniu": "途牛"
+          }
+
+          links = {
+              "ctrip": "https://www.ctrip.com",
+              "fliggy": "https://www.fliggy.com",
+              "qunar": "https://www.qunar.com",
+              "tongcheng": "https://www.ly.com",
+              "tuniu": "https://www.tuniu.com"
+          }
+
+          history = Path("price_history.json")
+          old = json.loads(
+              history.read_text()
+          ) if history.exists() else {}
+
+          current = {}
+          alerts = []
+          report = []
+
+          db = Path("data/prices.db")
+          if db.exists():
+              con = sqlite3.connect(str(db))
+              rows = con.execute("""
+                  SELECT depart_date, platform, MIN(price)
+                  FROM flight_prices
+                  WHERE price > 0
+                  GROUP BY depart_date, platform
+              """).fetchall()
+              con.close()
+          else:
+              rows = []
+
+          for date, platform, price in rows:
+              if date < today or platform not in names:
+                  continue
+
+              key = date + "|" + platform
+              price = float(price)
+              current[key] = price
+              previous = old.get(key)
+
+              report.append(
+                  f"- {date} {names[platform]}："
+                  f"¥{price:.0f}"
+              )
+
+              if previous and previous > price:
+                  drop = previous - price
+                  percent = drop / previous * 100
+
+                  if drop >= 100 or percent >= 10:
+                      alerts.append(
+                          f"### {date} · {names[platform]}\n"
+                          f"- 原价：¥{previous:.0f}\n"
+                          f"- 现价：¥{price:.0f}\n"
+                          f"- 降价：¥{drop:.0f} "
+                          f"（{percent:.1f}%）\n"
+                          f"- [查询机票]({links[platform]})"
+                      )
+
+          print("\n".join(report))
+
+          manual = os.environ.get(
+              "EVENT_NAME"
+          ) == "workflow_dispatch"
+
+          if alerts or manual:
+              title = (
+                  "✈️ 哈尔滨飞成都降价提醒"
+                  if alerts else
+                  "✈️ 机票监控测试通知"
+              )
+
+              content = (
+                  "\n\n".join(alerts)
+                  + "\n\n## 本轮报价\n\n"
+                  + ("\n".join(report) if report
+                     else "未获取到有效报价，请检查运行日志。")
+                  + "\n\n报价可能不含税，以购票页面为准。"
+              )
+
+              token = os.environ.get("SERVERCHAN_KEY", "")
+              if not token:
+                  raise SystemExit("Missing SERVERCHAN_KEY")
+
+              url = f"https://sctapi.ftqq.com/{token}.send"
+              data = urllib.parse.urlencode({
+                  "title": title,
+                  "desp": content
+              }).encode()
+
+              try:
+                  with urllib.request.urlopen(
+                      url, data=data, timeout=30
+                  ) as response:
+                      result = json.loads(response.read())
+                  if result.get("code") != 0:
+                      raise RuntimeError("Push failed")
+              except Exception:
+                  raise SystemExit("WeChat notification failed")
+
+              print("WeChat notification sent.")
+
+          old.update(current)
+          history.write_text(
+              json.dumps(old, ensure_ascii=False),
+              encoding="utf-8"
+          )
+
+          if not current:
+              raise SystemExit("No valid flight prices found")
+          PY
+
+      - name: Save price history
+        uses: actions/cache/save@v4
+        with:
+          path: price_history.json
+          key: flight-hrb-ctu-${{ github.run_id }}-${{ github.run_attempt }}
