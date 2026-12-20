@@ -107,7 +107,7 @@ jobs:
                               try:
                                   p = float(policy["atp"])
                                   if 100 <= p <= 50000:
-                                      prices.append(p)
+                                      prices.append(p); print("FLIGHT", p, {k: flight.get(k) for k in ("fn", "dac", "aac", "dat", "aat", "dt", "at")}) if p <= 900 else None
                               except (KeyError, TypeError, ValueError):
                                   pass
 
