@@ -1,0 +1,186 @@
+
+name: Flight API Diagnosis
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install chromium --with-deps
+
+      - name: Diagnose Ctrip and Tongcheng
+        run: |
+          python -u - <<'PY'
+          import json
+          from collections import Counter
+          from urllib.parse import quote
+          from playwright.sync_api import sync_playwright
+          from crawlers.ctrip import CtripCrawler
+          from crawlers.tongcheng import TongchengCrawler
+
+          def scan_ctrip(node, prices):
+              if isinstance(node, dict):
+                  try:
+                      if int(node.get("quantity", 0)) > 0:
+                          p = float(node["tprice"])
+                          if 100 <= p <= 50000:
+                              prices.append(p)
+                  except (KeyError, ValueError, TypeError):
+                      pass
+                  for v in node.values():
+                      scan_ctrip(v, prices)
+              elif isinstance(node, list):
+                  for v in node:
+                      scan_ctrip(v, prices)
+
+          def inspect_data(platform, obj):
+              if not isinstance(obj, dict):
+                  print("Unexpected response format")
+                  return
+
+              print("Root fields:", list(obj.keys()))
+              data = obj.get("data")
+              if isinstance(data, dict):
+                  print("Data fields:", list(data.keys()))
+
+              prices = []
+
+              if platform == "ctrip":
+                  flights = obj.get("fltitem")
+                  if not isinstance(flights, list):
+                      flights = (
+                          data.get("fltitem", [])
+                          if isinstance(data, dict) else []
+                      )
+                  if isinstance(flights, list):
+                      print("Flight count:", len(flights))
+                      scan_ctrip(flights, prices)
+                      if flights and isinstance(flights[0], dict):
+                          print("Flight fields:", list(flights[0]))
+
+              if platform == "tongcheng":
+                  if not isinstance(data, dict):
+                      return
+
+                  print("Unverified calendar price:",
+                        data.get("lp"))
+
+                  flights = data.get("fl", [])
+                  if not isinstance(flights, list):
+                      return
+
+                  print("Flight count:", len(flights))
+
+                  for flight in flights:
+                      if not isinstance(flight, dict):
+                          continue
+                      for policy in flight.get("lps") or []:
+                          if not isinstance(policy, dict):
+                              continue
+
+                          available = False
+                          for b in policy.get("brs") or []:
+                              try:
+                                  stock = int(b["al"])
+                                  if stock == -1 or stock > 0:
+                                      available = True
+                              except (KeyError, TypeError, ValueError):
+                                  pass
+
+                          if available:
+                              try:
+                                  p = float(policy["atp"])
+                                  if 100 <= p <= 50000:
+                                      prices.append(p)
+                              except (KeyError, TypeError, ValueError):
+                                  pass
+
+                  if flights and isinstance(flights[0], dict):
+                      print("Flight fields:", list(flights[0]))
+
+              print("Stock-backed price count:", len(prices))
+              print("Candidate minimum:",
+                    min(prices) if prices else "NO DATA")
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+
+              for cls in [CtripCrawler, TongchengCrawler]:
+                  platform = cls.name
+                  print("\n==========", platform, "==========")
+
+                  context = browser.new_context(
+                      **p.devices["iPhone 13"],
+                      locale="zh-CN",
+                      timezone_id="Asia/Shanghai"
+                  )
+
+                  page = context.new_page()
+                  captured = []
+                  statuses = Counter()
+
+                  def on_response(response):
+                      if response.request.resource_type in ("xhr", "fetch"):
+                          statuses[response.status] += 1
+                      if any(k in response.url for k in cls.XHR_KEYS):
+                          captured.append(response)
+
+                  page.on("response", on_response)
+
+                  url = cls.URL_TPL.format(
+                      from_city="HRB",
+                      to_city="CTU",
+                      from_name=quote("哈尔滨"),
+                      to_name=quote("成都"),
+                      date="2027-01-13"
+                  )
+
+                  try:
+                      response = page.goto(
+                          url,
+                          wait_until="domcontentloaded",
+                          timeout=45000
+                      )
+
+                      print("Page HTTP status:",
+                            response.status if response else "Unknown")
+
+                      page.wait_for_timeout(20000)
+
+                      print("XHR HTTP statuses:", dict(statuses))
+                      print("Matched API responses:", len(captured))
+
+                      for r in captured:
+                          print("API HTTP status:", r.status)
+                          try:
+                              inspect_data(platform, r.json())
+                          except Exception as e:
+                              print("Response parse error:",
+                                    type(e).__name__)
+
+                  except Exception as e:
+                      print("Navigation error:", type(e).__name__)
+
+                  finally:
+                      context.close()
+
+              browser.close()
+
+          print("\nDIAGNOSIS COMPLETE")
+          PY
