@@ -170,8 +170,8 @@ jobs:
                       print("XHR HTTP statuses:", dict(statuses))
                       print("Matched API responses:", len(captured))
 
-                      for r in captured:
-                          print("API HTTP status:", r.status)
+                      for r in captured:                         
+                          print("API HTTP status:", r.status, "Content-Type:", r.headers.get("content-type"), "Body length:", len(r.body()))
                           try:
                               inspect_data(platform, r.json())
                           except Exception as e:
