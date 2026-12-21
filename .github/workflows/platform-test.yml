@@ -66,7 +66,8 @@ jobs:
               }
           }
 
-          def inspect(obj, depth=0):
+          def 
+              inspect(obj); print("BUSINESS STATUS:", {k: obj.get(k) for k in ("bstatus", "code", "msg", "ret")}, "DATA TYPE:", type(obj.get("data")).__name__):
               if depth > 4:
                   return
 
