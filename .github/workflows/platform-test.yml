@@ -1,5 +1,5 @@
 
-name: Ctrip and Qunar Test
+name: Ctrip and Qunar Test V2
 
 on:
   workflow_dispatch:
@@ -28,7 +28,7 @@ jobs:
         run: |
           python -u - <<'PY'
           import json
-          from urllib.parse import urlencode
+          from urllib.parse import urlencode, urlsplit
           from playwright.sync_api import sync_playwright
 
           DATE = "2027-01-13"
@@ -66,22 +66,23 @@ jobs:
               }
           }
 
-          def 
-              inspect(obj); print("BUSINESS STATUS:", {k: obj.get(k) for k in ("bstatus", "code", "msg", "ret")}, "DATA TYPE:", type(obj.get("data")).__name__):
-              if depth > 4:
+          def inspect(obj, depth=0):
+              if depth > 5:
                   return
+
+              prefix = "  " * depth
 
               if isinstance(obj, dict):
                   print(
-                      "  " * depth,
+                      prefix,
                       "Fields:",
-                      list(obj.keys())[:40]
+                      list(obj.keys())[:50]
                   )
 
                   for key, value in obj.items():
                       if isinstance(value, (dict, list)):
                           print(
-                              "  " * depth,
+                              prefix,
                               "Structure:",
                               key
                           )
@@ -89,7 +90,7 @@ jobs:
 
               elif isinstance(obj, list):
                   print(
-                      "  " * depth,
+                      prefix,
                       "Array count:",
                       len(obj)
                   )
@@ -97,13 +98,84 @@ jobs:
                   if obj:
                       inspect(obj[0], depth + 1)
 
+          def inspect_status(obj):
+              if not isinstance(obj, dict):
+                  print("Unexpected JSON format")
+                  return
+
+              print("===== BUSINESS STATUS =====")
+
+              for key in ("code", "ret", "msg"):
+                  value = obj.get(key)
+                  if isinstance(
+                      value,
+                      (str, int, float, bool)
+                  ) or value is None:
+                      print(
+                          key,
+                          str(value)[:200]
+                      )
+
+              status = obj.get("bstatus")
+
+              if isinstance(status, dict):
+                  for key in (
+                      "code",
+                      "status",
+                      "msg"
+                  ):
+                      value = status.get(key)
+                      if isinstance(
+                          value,
+                          (str, int, float, bool)
+                      ) or value is None:
+                          print(
+                              "bstatus." + key,
+                              str(value)[:200]
+                          )
+
+              data = obj.get("data")
+
+              print(
+                  "DATA TYPE:",
+                  type(data).__name__
+              )
+
+              if data is None:
+                  print("DATA IS NULL")
+
+              elif isinstance(data, str):
+                  print(
+                      "DATA STRING LENGTH:",
+                      len(data)
+                  )
+
+                  try:
+                      decoded = json.loads(data)
+                      print("NESTED JSON STRUCTURE:")
+                      inspect(decoded)
+                  except Exception:
+                      print("NOT NESTED JSON")
+
+              elif isinstance(data, (dict, list)):
+                  print(
+                      "DATA ITEM COUNT:",
+                      len(data)
+                  )
+                  inspect(data)
+
+              print("===========================")
+
           with sync_playwright() as p:
-              browser = p.chromium.launch(headless=True)
+              browser = p.chromium.launch(
+                  headless=True
+              )
 
               for name, config in PLATFORMS.items():
 
                   print("\n========================")
                   print("PLATFORM:", name)
+                  print("DATE:", DATE)
                   print("========================")
 
                   context = browser.new_context(
@@ -119,10 +191,25 @@ jobs:
                   captured = []
 
                   def on_response(response):
-                      if config["endpoint"] in response.url:
+                      if (
+                          config["endpoint"]
+                          in response.url
+                      ):
                           captured.append(response)
 
-                  page.on("response", on_response)
+                      if response.status >= 400:
+                          u = urlsplit(response.url)
+                          print(
+                              "HTTP ERROR:",
+                              response.status,
+                              u.hostname,
+                              u.path
+                          )
+
+                  page.on(
+                      "response",
+                      on_response
+                  )
 
                   try:
                       response = page.goto(
@@ -133,26 +220,42 @@ jobs:
 
                       print(
                           "Page status:",
-                          response.status if response else None
+                          response.status
+                          if response else None
                       )
 
                       page.wait_for_timeout(20000)
 
-                      print("Page title:", page.title())
-                      print("API count:", len(captured))
+                      print(
+                          "Page title:",
+                          page.title()
+                      )
+
+                      print(
+                          "API count:",
+                          len(captured)
+                      )
 
                       valid_json = 0
 
                       for r in captured:
-                          print("API status:", r.status)
+
+                          print(
+                              "API status:",
+                              r.status
+                          )
 
                           print(
                               "Content type:",
-                              r.headers.get("content-type")
+                              r.headers.get(
+                                  "content-type"
+                              )
                           )
 
                           if r.status != 200:
-                              print("API REQUEST FAILED")
+                              print(
+                                  "API REQUEST FAILED"
+                              )
                               continue
 
                           try:
@@ -163,18 +266,30 @@ jobs:
 
                           valid_json += 1
 
+                          inspect_status(obj)
+
                           print("JSON STRUCTURE:")
                           inspect(obj)
 
-                      print("JSON responses:", valid_json)
+                      print(
+                          "JSON responses:",
+                          valid_json
+                      )
 
                       if not valid_json:
-                          print("NO USABLE JSON RESPONSE")
+                          print(
+                              "NO USABLE JSON RESPONSE"
+                          )
                       else:
-                          print("DATA REQUIRES VALIDATION")
+                          print(
+                              "DATA REQUIRES VALIDATION"
+                          )
 
                   except Exception as e:
-                      print("ERROR:", type(e).__name__)
+                      print(
+                          "ERROR:",
+                          type(e).__name__
+                      )
 
                   finally:
                       context.close()
