@@ -1,5 +1,5 @@
 
-name: Ctrip and Qunar Test V2
+name: Fliggy and Tuniu Test
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 8
 
     steps:
       - uses: actions/checkout@v4
@@ -24,9 +24,10 @@ jobs:
           pip install playwright
           python -m playwright install chromium --with-deps
 
-      - name: Test flight platforms
+      - name: Test Fliggy and Tuniu
         run: |
           python -u - <<'PY'
+          import re
           import json
           from urllib.parse import urlencode, urlsplit
           from playwright.sync_api import sync_playwright
@@ -34,40 +35,31 @@ jobs:
           DATE = "2027-01-13"
 
           PLATFORMS = {
-              "ctrip": {
-                  "url": (
-                      "https://m.ctrip.com/html5/flight/taro/first?"
-                      + urlencode({
-                          "from": "inner",
-                          "tripType": "ONE_WAY",
-                          "dcity": "HRB",
-                          "dcityName": "哈尔滨",
-                          "acity": "CTU",
-                          "acityName": "成都",
-                          "ddate": DATE
-                      })
-                  ),
-                  "endpoint": "flightListSearchForH5"
-              },
-              "qunar": {
-                  "url": (
-                      "https://touch.qunar.com/ncs/page/flightlist?"
-                      + urlencode({
-                          "depCity": "哈尔滨",
-                          "arrCity": "成都",
-                          "goDate": DATE,
-                          "from": "touch_index_search",
-                          "child": 0,
-                          "baby": 0,
-                          "cabinType": 0
-                      })
-                  ),
-                  "endpoint": "touchInnerList"
-              }
+              "fliggy": (
+                  "https://h5.m.taobao.com/trip/flight/search.html?"
+                  + urlencode({
+                      "depCity": "HRB",
+                      "arrCity": "CTU",
+                      "depDate": DATE,
+                      "tripType": 0
+                  })
+              ),
+              "tuniu": (
+                  "https://m.tuniu.com/flight/domestic/new/"
+                  "HRB_CTU_OW_1_0_0?"
+                  + urlencode({
+                      "deptDate": DATE,
+                      "isGo": 0
+                  })
+              )
           }
 
-          def inspect(obj, depth=0):
-              if depth > 5:
+          FLIGHT_PATTERN = re.compile(
+              r"\b[A-Z0-9]{2}\d{3,4}\b"
+          )
+
+          def inspect_json(obj, depth=0):
+              if depth > 4:
                   return
 
               prefix = "  " * depth
@@ -75,103 +67,117 @@ jobs:
               if isinstance(obj, dict):
                   print(
                       prefix,
-                      "Fields:",
-                      list(obj.keys())[:50]
+                      "FIELDS:",
+                      list(obj.keys())[:30]
                   )
+
+                  for key in (
+                      "code",
+                      "success",
+                      "ret",
+                      "msg",
+                      "message",
+                      "errorCode",
+                      "errorMessage"
+                  ):
+                      value = obj.get(key)
+
+                      if isinstance(
+                          value,
+                          (str, int, float, bool)
+                      ):
+                          print(
+                              prefix,
+                              key,
+                              str(value)[:150]
+                          )
 
                   for key, value in obj.items():
                       if isinstance(value, (dict, list)):
-                          print(
-                              prefix,
-                              "Structure:",
-                              key
-                          )
-                          inspect(value, depth + 1)
+                          print(prefix, "NODE:", key)
+                          inspect_json(value, depth + 1)
 
               elif isinstance(obj, list):
                   print(
                       prefix,
-                      "Array count:",
+                      "ARRAY COUNT:",
                       len(obj)
                   )
 
                   if obj:
-                      inspect(obj[0], depth + 1)
+                      inspect_json(obj[0], depth + 1)
 
-          def inspect_status(obj):
-              if not isinstance(obj, dict):
-                  print("Unexpected JSON format")
-                  return
+          def find_candidates(obj):
+              candidates = []
 
-              print("===== BUSINESS STATUS =====")
+              def walk(node):
+                  if isinstance(node, dict):
 
-              for key in ("code", "ret", "msg"):
-                  value = obj.get(key)
-                  if isinstance(
-                      value,
-                      (str, int, float, bool)
-                  ) or value is None:
-                      print(
-                          key,
-                          str(value)[:200]
-                      )
+                      number = None
+                      price = None
 
-              status = obj.get("bstatus")
+                      for key in (
+                          "flightNo",
+                          "flightNumber",
+                          "flightNum",
+                          "flight_no",
+                          "fn"
+                      ):
+                          value = str(
+                              node.get(key) or ""
+                          ).upper()
 
-              if isinstance(status, dict):
-                  for key in (
-                      "code",
-                      "status",
-                      "msg"
-                  ):
-                      value = status.get(key)
-                      if isinstance(
-                          value,
-                          (str, int, float, bool)
-                      ) or value is None:
-                          print(
-                              "bstatus." + key,
-                              str(value)[:200]
+                          if FLIGHT_PATTERN.fullmatch(value):
+                              number = value
+                              break
+
+                      for key in (
+                          "salePrice",
+                          "baseFare",
+                          "barePrice",
+                          "price",
+                          "adultPrice"
+                      ):
+                          try:
+                              value = float(node[key])
+
+                              if 0 < value <= 50000:
+                                  price = value
+                                  break
+
+                          except (
+                              KeyError,
+                              TypeError,
+                              ValueError
+                          ):
+                              continue
+
+                      if number and price is not None:
+                          candidates.append(
+                              (number, price)
                           )
 
-              data = obj.get("data")
+                      for value in node.values():
+                          if isinstance(value, (dict, list)):
+                              walk(value)
 
-              print(
-                  "DATA TYPE:",
-                  type(data).__name__
+                  elif isinstance(node, list):
+                      for value in node:
+                          walk(value)
+
+              walk(obj)
+
+              return sorted(
+                  set(candidates),
+                  key=lambda x: x[1]
               )
-
-              if data is None:
-                  print("DATA IS NULL")
-
-              elif isinstance(data, str):
-                  print(
-                      "DATA STRING LENGTH:",
-                      len(data)
-                  )
-
-                  try:
-                      decoded = json.loads(data)
-                      print("NESTED JSON STRUCTURE:")
-                      inspect(decoded)
-                  except Exception:
-                      print("NOT NESTED JSON")
-
-              elif isinstance(data, (dict, list)):
-                  print(
-                      "DATA ITEM COUNT:",
-                      len(data)
-                  )
-                  inspect(data)
-
-              print("===========================")
 
           with sync_playwright() as p:
               browser = p.chromium.launch(
                   headless=True
               )
 
-              for name, config in PLATFORMS.items():
+              for name, url in PLATFORMS.items():
 
                   print("\n========================")
                   print("PLATFORM:", name)
@@ -188,17 +194,12 @@ jobs:
                   )
 
                   page = context.new_page()
-                  captured = []
+                  responses = []
 
                   def on_response(response):
-                      if (
-                          config["endpoint"]
-                          in response.url
-                      ):
-                          captured.append(response)
+                      u = urlsplit(response.url)
 
                       if response.status >= 400:
-                          u = urlsplit(response.url)
                           print(
                               "HTTP ERROR:",
                               response.status,
@@ -206,83 +207,171 @@ jobs:
                               u.path
                           )
 
-                  page.on(
-                      "response",
-                      on_response
-                  )
+                      if response.request.resource_type in (
+                          "xhr",
+                          "fetch"
+                      ):
+                          responses.append(response)
+
+                  page.on("response", on_response)
 
                   try:
                       response = page.goto(
-                          config["url"],
+                          url,
                           wait_until="domcontentloaded",
                           timeout=45000
                       )
 
-                      print(
-                          "Page status:",
+                      status = (
                           response.status
                           if response else None
                       )
 
+                      print("PAGE STATUS:", status)
+
+                      if status is not None and status >= 400:
+                          print("PAGE REQUEST FAILED")
+                          continue
+
                       page.wait_for_timeout(20000)
 
                       print(
-                          "Page title:",
+                          "PAGE TITLE:",
                           page.title()
                       )
 
+                      final_url = urlsplit(page.url)
+
                       print(
-                          "API count:",
-                          len(captured)
+                          "FINAL PAGE:",
+                          final_url.hostname,
+                          final_url.path
                       )
 
-                      valid_json = 0
+                      try:
+                          body = page.locator(
+                              "body"
+                          ).inner_text(timeout=5000)
 
-                      for r in captured:
-
-                          print(
-                              "API status:",
-                              r.status
-                          )
-
-                          print(
-                              "Content type:",
-                              r.headers.get(
-                                  "content-type"
+                          numbers = sorted(
+                              set(
+                                  FLIGHT_PATTERN.findall(
+                                      body
+                                  )
                               )
                           )
+
+                          print(
+                              "PAGE FLIGHT CANDIDATES:",
+                              numbers[:30]
+                          )
+
+                          print(
+                              "PAGE TEXT LENGTH:",
+                              len(body)
+                          )
+
+                          for keyword in (
+                              "暂无航班",
+                              "没有航班",
+                              "查询失败",
+                              "访问受限",
+                              "安全验证",
+                              "请登录"
+                          ):
+                              if keyword in body:
+                                  print(
+                                      "PAGE MESSAGE:",
+                                      keyword
+                                  )
+
+                      except Exception:
+                          print("PAGE TEXT UNAVAILABLE")
+
+                      json_count = 0
+                      all_candidates = set()
+
+                      for r in responses[:100]:
+
+                          u = urlsplit(r.url)
 
                           if r.status != 200:
-                              print(
-                                  "API REQUEST FAILED"
-                              )
+                              continue
+
+                          content_type = r.headers.get(
+                              "content-type",
+                              ""
+                          )
+
+                          if "json" not in content_type.lower():
                               continue
 
                           try:
-                              obj = r.json()
+                              raw = r.body()
+
+                              if len(raw) > 5000000:
+                                  continue
+
+                              obj = json.loads(raw)
+
                           except Exception:
-                              print("INVALID JSON")
                               continue
 
-                          valid_json += 1
+                          json_count += 1
 
-                          inspect_status(obj)
+                          print(
+                              "\nJSON API:",
+                              u.hostname,
+                              u.path
+                          )
 
-                          print("JSON STRUCTURE:")
-                          inspect(obj)
+                          print(
+                              "BODY LENGTH:",
+                              len(raw)
+                          )
+
+                          if any(
+                              word in r.url.lower()
+                              for word in (
+                                  "flight",
+                                  "fare",
+                                  "search",
+                                  "airlist"
+                              )
+                          ):
+                              inspect_json(obj)
+
+                          candidates = find_candidates(obj)
+
+                          for number, price in candidates:
+                              all_candidates.add(
+                                  (number, price)
+                              )
+
+                      print("\nJSON COUNT:", json_count)
 
                       print(
-                          "JSON responses:",
-                          valid_json
+                          "CANDIDATE COUNT:",
+                          len(all_candidates)
                       )
 
-                      if not valid_json:
+                      for number, price in sorted(
+                          all_candidates,
+                          key=lambda x: x[1]
+                      )[:20]:
                           print(
-                              "NO USABLE JSON RESPONSE"
+                              "CANDIDATE:",
+                              number,
+                              price
+                          )
+
+                      if not all_candidates:
+                          print(
+                              "NO FLIGHT PRICE CANDIDATES"
                           )
                       else:
                           print(
-                              "DATA REQUIRES VALIDATION"
+                              "CANDIDATES REQUIRE VALIDATION"
                           )
 
                   except Exception as e:
